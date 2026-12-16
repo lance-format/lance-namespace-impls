@@ -137,11 +137,30 @@ The implementation:
 3. Construct a CreateGenericTableRequest with:
     - `name`: the table name
     - `format`: `lance`
-    - `base-location`: the specified location
+    - `base-location`: the specified location; when none is given, `{namespace location}/{table name}.lance`, where the namespace location is the namespace's `location` property (Polaris does not default a generic table's location)
     - `doc`: optional description from properties
     - `properties`: table properties including `table_type=lance`
 4. POST to `/api/catalog/polaris/v1/{catalog}/namespaces/{namespace}/generic-tables`
 5. Return the created table location, table properties, and `managed_versioning=false`
+
+**Error Handling:**
+
+If the parent namespace does not exist, return error code `1` (NamespaceNotFound).
+
+If the table already exists, return error code `5` (TableAlreadyExists).
+
+If the server returns an error, return error code `18` (Internal).
+
+### RegisterTable
+
+Registers an existing Lance dataset as a Lance table in Polaris.
+
+The implementation:
+
+1. Parse the table identifier to extract catalog (first level), namespace (middle levels), and table name (last level)
+2. Validate that at least 3 levels are provided and that a location is given
+3. POST a CreateGenericTableRequest (format `lance`, `base-location` set to the given location) to `/api/catalog/polaris/v1/{catalog}/namespaces/{namespace}/generic-tables`
+4. Return the table location and properties
 
 **Error Handling:**
 

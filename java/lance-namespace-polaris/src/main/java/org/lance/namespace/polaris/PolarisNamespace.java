@@ -38,6 +38,8 @@ import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.NamespaceExistsRequest;
 import org.lance.namespace.model.NamespaceExistsResponse;
+import org.lance.namespace.model.RegisterTableRequest;
+import org.lance.namespace.model.RegisterTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 import org.lance.namespace.model.TableExistsResponse;
 import org.lance.namespace.rest.RestClient;
@@ -292,55 +294,102 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
     }
   }
 
+  /**
+   * Creates the Polaris generic table (format lance). Without a location the table goes to {@code
+   * <namespace location>/<table>.lance}: Polaris gives every namespace a {@code location} but does
+   * not default a generic table's base-location, and an entry without one cannot be read or
+   * dropped.
+   */
   @Override
   public DeclareTableResponse declareTable(DeclareTableRequest request) {
     ObjectIdentifier tableId = ObjectIdentifier.of(request.getId());
     ValidationUtil.checkArgument(
         tableId.levels() >= 3, "Table identifier must have catalog, namespace, and table name");
+    String location = request.getLocation();
+    if (location == null || location.isEmpty()) {
+      location = defaultTableLocation(tableId);
+    }
+    PolarisModels.GenericTable table =
+        createGenericTable(tableId, location, request.getProperties());
 
+    DeclareTableResponse result = new DeclareTableResponse();
+    result.setLocation(
+        table != null && table.getBaseLocation() != null ? table.getBaseLocation() : location);
+    result.setProperties(table != null ? table.getProperties() : null);
+    result.setManagedVersioning(false);
+    return result;
+  }
+
+  /** Adds an existing Lance dataset at {@code location} as a Polaris generic table. */
+  @Override
+  public RegisterTableResponse registerTable(RegisterTableRequest request) {
+    ObjectIdentifier tableId = ObjectIdentifier.of(request.getId());
+    ValidationUtil.checkArgument(
+        tableId.levels() >= 3, "Table identifier must have catalog, namespace, and table name");
+    ValidationUtil.checkArgument(
+        request.getLocation() != null && !request.getLocation().isEmpty(),
+        "registerTable needs a location");
+    PolarisModels.GenericTable table =
+        createGenericTable(tableId, request.getLocation(), request.getProperties());
+
+    RegisterTableResponse result = new RegisterTableResponse();
+    result.setLocation(
+        table != null && table.getBaseLocation() != null
+            ? table.getBaseLocation()
+            : request.getLocation());
+    result.setProperties(table != null ? table.getProperties() : null);
+    return result;
+  }
+
+  private PolarisModels.GenericTable createGenericTable(
+      ObjectIdentifier tableId, String location, Map<String, String> requestProperties) {
+    List<String> parts = tableId.listStyleId();
+    String catalog = parts.get(0);
+    String tableName = parts.get(parts.size() - 1);
+    String namespacePath = encodeNamespace(parts.subList(1, parts.size() - 1));
+    Map<String, String> properties =
+        LanceTableUtil.mergeTableProperties(
+            requestProperties, Collections.singletonMap(TABLE_TYPE_KEY, TABLE_FORMAT_LANCE));
+    PolarisModels.CreateGenericTableRequest tableRequest =
+        new PolarisModels.CreateGenericTableRequest(
+            tableName, TABLE_FORMAT_LANCE, location, null, properties);
     try {
-      List<String> parts = tableId.listStyleId();
-      String catalog = parts.get(0);
-      String tableName = parts.get(parts.size() - 1);
-      List<String> namespaceParts = parts.subList(1, parts.size() - 1);
-      String namespacePath = encodeNamespace(namespaceParts);
-
-      Map<String, String> properties =
-          LanceTableUtil.mergeTableProperties(
-              request.getProperties(),
-              Collections.singletonMap(TABLE_TYPE_KEY, TABLE_FORMAT_LANCE));
-      String comment = null;
-
-      PolarisModels.CreateGenericTableRequest tableRequest =
-          new PolarisModels.CreateGenericTableRequest(
-              tableName, TABLE_FORMAT_LANCE, request.getLocation(), comment, properties);
-
       PolarisModels.LoadGenericTableResponse response =
           restClient.post(
               "/polaris/v1/" + catalog + "/namespaces/" + namespacePath + "/generic-tables",
               tableRequest,
               PolarisModels.LoadGenericTableResponse.class);
-
-      LOG.info("Created Lance table: {}.{}.{}", catalog, namespacePath, tableName);
-
-      DeclareTableResponse result = new DeclareTableResponse();
-      PolarisModels.GenericTable responseTable = response != null ? response.getTable() : null;
-      result.setLocation(
-          responseTable != null && responseTable.getBaseLocation() != null
-              ? responseTable.getBaseLocation()
-              : request.getLocation());
-      result.setProperties(
-          responseTable != null && responseTable.getProperties() != null
-              ? responseTable.getProperties()
-              : properties);
-      result.setManagedVersioning(false);
-      return result;
+      LOG.info("Created Lance table {} at {}", tableId.stringStyleId(), location);
+      return response != null ? response.getTable() : null;
     } catch (RestClientException e) {
       if (e.isConflict()) {
         throw new TableAlreadyExistsException("Table already exists: " + tableId.stringStyleId());
       }
+      if (e.isNotFound()) {
+        throw new NamespaceNotFoundException(
+            "Namespace not found for table: " + tableId.stringStyleId());
+      }
       throw new InternalException("Failed to create table: " + e.getMessage());
     }
+  }
+
+  /** {@code <namespace location>/<table>.lance}; fails if the namespace has no location. */
+  private String defaultTableLocation(ObjectIdentifier tableId) {
+    List<String> parts = tableId.listStyleId();
+    DescribeNamespaceRequest nsRequest = new DescribeNamespaceRequest();
+    nsRequest.setId(parts.subList(0, parts.size() - 1));
+    Map<String, String> nsProperties = describeNamespace(nsRequest).getProperties();
+    String nsLocation = nsProperties != null ? nsProperties.get("location") : null;
+    if (nsLocation == null || nsLocation.isEmpty()) {
+      throw new InvalidInputException(
+          "No location for "
+              + tableId.stringStyleId()
+              + ": the request has none and its namespace has no 'location' property");
+    }
+    while (nsLocation.endsWith("/")) {
+      nsLocation = nsLocation.substring(0, nsLocation.length() - 1);
+    }
+    return nsLocation + "/" + parts.get(parts.size() - 1) + ".lance";
   }
 
   @Override

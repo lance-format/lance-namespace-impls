@@ -29,6 +29,7 @@ import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.NamespaceExistsRequest;
+import org.lance.namespace.model.RegisterTableRequest;
 import org.lance.namespace.model.TableExistsRequest;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -353,6 +354,33 @@ public class TestPolarisNamespaceIntegration {
       DropNamespaceRequest drop = new DropNamespaceRequest();
       drop.setId(id);
       namespace.dropNamespace(drop);
+    }
+  }
+
+  @Test
+  public void testDeclareWithoutLocationAndRegister() {
+    CreateNamespaceRequest nsRequest = new CreateNamespaceRequest();
+    nsRequest.setId(Arrays.asList(testCatalog, testNamespace));
+    namespace.createNamespace(nsRequest);
+
+    // Without a location the table goes under the namespace's location
+    DeclareTableRequest declare = new DeclareTableRequest();
+    declare.setId(Arrays.asList(testCatalog, testNamespace, "declared"));
+    assertThat(namespace.declareTable(declare).getLocation()).endsWith("/declared.lance");
+
+    RegisterTableRequest register = new RegisterTableRequest();
+    register.setId(Arrays.asList(testCatalog, testNamespace, "registered"));
+    register.setLocation("/tmp/polaris-test/" + testNamespace + "/registered.lance");
+    namespace.registerTable(register);
+    DescribeTableRequest describe = new DescribeTableRequest();
+    describe.setId(Arrays.asList(testCatalog, testNamespace, "registered"));
+    assertThat(namespace.describeTable(describe).getLocation())
+        .isEqualTo("/tmp/polaris-test/" + testNamespace + "/registered.lance");
+
+    for (String table : Arrays.asList("declared", "registered")) {
+      DeregisterTableRequest deregister = new DeregisterTableRequest();
+      deregister.setId(Arrays.asList(testCatalog, testNamespace, table));
+      namespace.deregisterTable(deregister);
     }
   }
 }
