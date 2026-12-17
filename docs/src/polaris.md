@@ -32,7 +32,7 @@ The **catalog** is the first level of the namespace hierarchy. It determines whi
 
 A **child namespace** is a nested namespace in Polaris. Polaris supports arbitrary nesting depth. The **namespace identifier** format is `[catalog, namespace1, namespace2, ...]` (e.g., `["my-catalog", "schema", "subschema"]`).
 
-For API calls, namespace levels (excluding the catalog) are joined with the `.` delimiter. The catalog is used in the API path as `/api/catalog/v1/{catalog}/namespaces`.
+For API calls, namespace levels (excluding the catalog) are URL-encoded and joined with the unit separator `0x1F` (`%1F`), as the Iceberg REST specification requires. Joining with `.` would address a single namespace whose name contains a dot. The catalog is used in the API path as `/api/catalog/v1/{catalog}/namespaces`.
 
 **Namespace properties** are stored in the namespace's properties map, returned by the Polaris namespace API.
 
@@ -81,8 +81,9 @@ The implementation:
 1. Parse the parent namespace identifier to extract the catalog (first level)
 2. Validate that at least 1 level (catalog) is provided
 3. For catalog-level listing: GET `/api/catalog/v1/{catalog}/namespaces`
-4. For nested namespace listing: GET `/api/catalog/v1/{catalog}/namespaces/{parent}/namespaces`
-5. Convert the response namespace arrays to dot-separated strings, prefixing with the catalog name
+4. For nested namespace listing: GET `/api/catalog/v1/{catalog}/namespaces?parent={parent}`, with the parent levels encoded as above
+5. Follow `next-page-token` until every page is read
+6. Return the name of each child namespace (the last level of each response namespace), relative to the parent
 
 **Error Handling:**
 
@@ -136,11 +137,30 @@ The implementation:
 3. Construct a CreateGenericTableRequest with:
     - `name`: the table name
     - `format`: `lance`
-    - `base-location`: the specified location
+    - `base-location`: the specified location; when none is given, `{namespace location}/{table name}.lance`, where the namespace location is the namespace's `location` property (Polaris does not default a generic table's location)
     - `doc`: optional description from properties
     - `properties`: table properties including `table_type=lance`
 4. POST to `/api/catalog/polaris/v1/{catalog}/namespaces/{namespace}/generic-tables`
 5. Return the created table location, table properties, and `managed_versioning=false`
+
+**Error Handling:**
+
+If the parent namespace does not exist, return error code `1` (NamespaceNotFound).
+
+If the table already exists, return error code `5` (TableAlreadyExists).
+
+If the server returns an error, return error code `18` (Internal).
+
+### RegisterTable
+
+Registers an existing Lance dataset as a Lance table in Polaris.
+
+The implementation:
+
+1. Parse the table identifier to extract catalog (first level), namespace (middle levels), and table name (last level)
+2. Validate that at least 3 levels are provided and that a location is given
+3. POST a CreateGenericTableRequest (format `lance`, `base-location` set to the given location) to `/api/catalog/polaris/v1/{catalog}/namespaces/{namespace}/generic-tables`
+4. Return the table location and properties
 
 **Error Handling:**
 
@@ -158,7 +178,7 @@ The implementation:
 
 1. Parse the namespace identifier to extract the catalog (first level) and namespace path
 2. Validate that at least 2 levels are provided (catalog + namespace)
-3. GET `/api/catalog/polaris/v1/{catalog}/namespaces/{namespace}/generic-tables`
+3. GET `/api/catalog/polaris/v1/{catalog}/namespaces/{namespace}/generic-tables`, following `next-page-token` until every page is read
 4. When `include_declared=true` or unset, extract table names from the response identifiers
 5. When `include_declared=false`, load each generic table and only include entries whose `base-location` can be opened as a Lance dataset
 

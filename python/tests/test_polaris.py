@@ -116,9 +116,11 @@ class TestPolarisNamespace(unittest.TestCase):
 
         self.assertEqual(
             sorted(response.namespaces),
-            ["test_catalog.ns1", "test_catalog.ns2", "test_catalog.ns3"],
+            ["ns1", "ns2", "ns3"],
         )
-        mock_client.get.assert_called_once_with("/v1/test_catalog/namespaces")
+        mock_client.get.assert_called_once_with(
+            "/v1/test_catalog/namespaces", params=None
+        )
 
     @patch("lance_namespace_impls.polaris.RestClient")
     def test_list_namespaces_nested(self, mock_rest_client_class):
@@ -139,10 +141,59 @@ class TestPolarisNamespace(unittest.TestCase):
 
         self.assertEqual(
             sorted(response.namespaces),
-            ["test_catalog.parent.child1", "test_catalog.parent.child2"],
+            ["child1", "child2"],
         )
         mock_client.get.assert_called_once_with(
-            "/v1/test_catalog/namespaces/parent/namespaces"
+            "/v1/test_catalog/namespaces", params={"parent": "parent"}
+        )
+
+    @patch("lance_namespace_impls.polaris.RestClient")
+    def test_list_namespaces_multi_level_parent_with_pages(
+        self, mock_rest_client_class
+    ):
+        """Nested parents are joined by 0x1F and every page is read."""
+        mock_client = MagicMock()
+        mock_rest_client_class.return_value = mock_client
+        mock_client.get.side_effect = [
+            {"namespaces": [["a", "b", "c1"]], "next-page-token": "t1"},
+            {"namespaces": [["a", "b", "c2"]], "next-page-token": None},
+        ]
+
+        namespace = PolarisNamespace(**self.properties)
+        request = ListNamespacesRequest()
+        request.id = ["test_catalog", "a", "b"]
+
+        response = namespace.list_namespaces(request)
+
+        self.assertEqual(sorted(response.namespaces), ["c1", "c2"])
+        self.assertEqual(
+            mock_client.get.call_args_list[1].kwargs["params"],
+            {"parent": "a\x1fb", "pageToken": "t1"},
+        )
+
+    @patch("lance_namespace_impls.polaris.RestClient")
+    def test_describe_table_nested_namespace_path(self, mock_rest_client_class):
+        """Nested namespace levels are encoded with %1F in the URL path."""
+        mock_client = MagicMock()
+        mock_rest_client_class.return_value = mock_client
+        mock_client.get.return_value = {
+            "table": {
+                "name": "t",
+                "format": "lance",
+                "base-location": "s3://bucket/a/b/t.lance",
+                "properties": {},
+            }
+        }
+
+        namespace = PolarisNamespace(**self.properties)
+        request = DescribeTableRequest()
+        request.id = ["test_catalog", "a", "b", "t"]
+
+        response = namespace.describe_table(request)
+
+        self.assertEqual(response.location, "s3://bucket/a/b/t.lance")
+        mock_client.get.assert_called_once_with(
+            "/polaris/v1/test_catalog/namespaces/a%1Fb/generic-tables/t"
         )
 
     @patch("lance_namespace_impls.polaris.RestClient")

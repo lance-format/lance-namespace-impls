@@ -38,6 +38,8 @@ import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.NamespaceExistsRequest;
 import org.lance.namespace.model.NamespaceExistsResponse;
+import org.lance.namespace.model.RegisterTableRequest;
+import org.lance.namespace.model.RegisterTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 import org.lance.namespace.model.TableExistsResponse;
 import org.lance.namespace.rest.RestClient;
@@ -52,6 +54,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -141,7 +145,7 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       List<String> parts = namespaceId.listStyleId();
       String catalog = parts.get(0);
       List<String> namespaceParts = parts.subList(1, parts.size());
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
       PolarisModels.NamespaceResponse response =
           restClient.get(
@@ -171,28 +175,41 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
     try {
       List<String> parts = parentId.listStyleId();
       String catalog = parts.get(0);
+      // Iceberg REST lists child namespaces with ?parent=<levels joined by 0x1F>, not a sub-path.
       String path = "/v1/" + catalog + "/namespaces";
+      String query = "";
       if (parts.size() > 1) {
-        List<String> namespaceParts = parts.subList(1, parts.size());
-        path = "/v1/" + catalog + "/namespaces/" + String.join(".", namespaceParts) + "/namespaces";
+        query = "parent=" + encodeNamespace(parts.subList(1, parts.size()));
       }
 
-      PolarisModels.ListNamespacesResponse response =
-          restClient.get(path, PolarisModels.ListNamespacesResponse.class);
+      // Lance namespace semantics: return the names of the immediate children, relative to the
+      // parent (the last Polaris level), not catalog-qualified dotted paths.
+      Set<String> namespaceSet = new LinkedHashSet<>();
+      String pageToken = null;
+      do {
+        PolarisModels.ListNamespacesResponse response =
+            restClient.get(
+                withQuery(path, query, pageToken), PolarisModels.ListNamespacesResponse.class);
+        if (response == null) {
+          break;
+        }
+        if (response.getNamespaces() != null) {
+          for (List<String> ns : response.getNamespaces()) {
+            if (!ns.isEmpty()) {
+              namespaceSet.add(ns.get(ns.size() - 1));
+            }
+          }
+        }
+        pageToken = response.getNextPageToken();
+      } while (pageToken != null && !pageToken.isEmpty());
 
       ListNamespacesResponse result = new ListNamespacesResponse();
-      Set<String> namespaceSet = new LinkedHashSet<>();
-      if (response.getNamespaces() != null) {
-        for (List<String> ns : response.getNamespaces()) {
-          List<String> fullNs = new java.util.ArrayList<>();
-          fullNs.add(catalog);
-          fullNs.addAll(ns);
-          namespaceSet.add(String.join(".", fullNs));
-        }
-      }
       result.setNamespaces(namespaceSet);
       return result;
     } catch (RestClientException e) {
+      if (e.isNotFound()) {
+        throw new NamespaceNotFoundException("Namespace not found: " + parentId.stringStyleId());
+      }
       throw new InternalException("Failed to list namespaces: " + e.getMessage());
     }
   }
@@ -211,7 +228,7 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       List<String> parts = namespaceId.listStyleId();
       String catalog = parts.get(0);
       List<String> namespaceParts = parts.subList(1, parts.size());
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
       restClient.delete("/v1/" + catalog + "/namespaces/" + namespacePath);
       LOG.info("Dropped namespace: {}.{}", catalog, namespacePath);
@@ -234,7 +251,7 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       List<String> parts = namespaceId.listStyleId();
       String catalog = parts.get(0);
       List<String> namespaceParts = parts.subList(1, parts.size());
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
       restClient.get(
           "/v1/" + catalog + "/namespaces/" + namespacePath, PolarisModels.NamespaceResponse.class);
@@ -258,7 +275,7 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       String catalog = parts.get(0);
       String tableName = parts.get(parts.size() - 1);
       List<String> namespaceParts = parts.subList(1, parts.size() - 1);
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
       restClient.get(
           "/polaris/v1/"
@@ -277,55 +294,102 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
     }
   }
 
+  /**
+   * Creates the Polaris generic table (format lance). Without a location the table goes to {@code
+   * <namespace location>/<table>.lance}: Polaris gives every namespace a {@code location} but does
+   * not default a generic table's base-location, and an entry without one cannot be read or
+   * dropped.
+   */
   @Override
   public DeclareTableResponse declareTable(DeclareTableRequest request) {
     ObjectIdentifier tableId = ObjectIdentifier.of(request.getId());
     ValidationUtil.checkArgument(
         tableId.levels() >= 3, "Table identifier must have catalog, namespace, and table name");
+    String location = request.getLocation();
+    if (location == null || location.isEmpty()) {
+      location = defaultTableLocation(tableId);
+    }
+    PolarisModels.GenericTable table =
+        createGenericTable(tableId, location, request.getProperties());
 
+    DeclareTableResponse result = new DeclareTableResponse();
+    result.setLocation(
+        table != null && table.getBaseLocation() != null ? table.getBaseLocation() : location);
+    result.setProperties(table != null ? table.getProperties() : null);
+    result.setManagedVersioning(false);
+    return result;
+  }
+
+  /** Adds an existing Lance dataset at {@code location} as a Polaris generic table. */
+  @Override
+  public RegisterTableResponse registerTable(RegisterTableRequest request) {
+    ObjectIdentifier tableId = ObjectIdentifier.of(request.getId());
+    ValidationUtil.checkArgument(
+        tableId.levels() >= 3, "Table identifier must have catalog, namespace, and table name");
+    ValidationUtil.checkArgument(
+        request.getLocation() != null && !request.getLocation().isEmpty(),
+        "registerTable needs a location");
+    PolarisModels.GenericTable table =
+        createGenericTable(tableId, request.getLocation(), request.getProperties());
+
+    RegisterTableResponse result = new RegisterTableResponse();
+    result.setLocation(
+        table != null && table.getBaseLocation() != null
+            ? table.getBaseLocation()
+            : request.getLocation());
+    result.setProperties(table != null ? table.getProperties() : null);
+    return result;
+  }
+
+  private PolarisModels.GenericTable createGenericTable(
+      ObjectIdentifier tableId, String location, Map<String, String> requestProperties) {
+    List<String> parts = tableId.listStyleId();
+    String catalog = parts.get(0);
+    String tableName = parts.get(parts.size() - 1);
+    String namespacePath = encodeNamespace(parts.subList(1, parts.size() - 1));
+    Map<String, String> properties =
+        LanceTableUtil.mergeTableProperties(
+            requestProperties, Collections.singletonMap(TABLE_TYPE_KEY, TABLE_FORMAT_LANCE));
+    PolarisModels.CreateGenericTableRequest tableRequest =
+        new PolarisModels.CreateGenericTableRequest(
+            tableName, TABLE_FORMAT_LANCE, location, null, properties);
     try {
-      List<String> parts = tableId.listStyleId();
-      String catalog = parts.get(0);
-      String tableName = parts.get(parts.size() - 1);
-      List<String> namespaceParts = parts.subList(1, parts.size() - 1);
-      String namespacePath = String.join(".", namespaceParts);
-
-      Map<String, String> properties =
-          LanceTableUtil.mergeTableProperties(
-              request.getProperties(),
-              Collections.singletonMap(TABLE_TYPE_KEY, TABLE_FORMAT_LANCE));
-      String comment = null;
-
-      PolarisModels.CreateGenericTableRequest tableRequest =
-          new PolarisModels.CreateGenericTableRequest(
-              tableName, TABLE_FORMAT_LANCE, request.getLocation(), comment, properties);
-
       PolarisModels.LoadGenericTableResponse response =
           restClient.post(
               "/polaris/v1/" + catalog + "/namespaces/" + namespacePath + "/generic-tables",
               tableRequest,
               PolarisModels.LoadGenericTableResponse.class);
-
-      LOG.info("Created Lance table: {}.{}.{}", catalog, namespacePath, tableName);
-
-      DeclareTableResponse result = new DeclareTableResponse();
-      PolarisModels.GenericTable responseTable = response != null ? response.getTable() : null;
-      result.setLocation(
-          responseTable != null && responseTable.getBaseLocation() != null
-              ? responseTable.getBaseLocation()
-              : request.getLocation());
-      result.setProperties(
-          responseTable != null && responseTable.getProperties() != null
-              ? responseTable.getProperties()
-              : properties);
-      result.setManagedVersioning(false);
-      return result;
+      LOG.info("Created Lance table {} at {}", tableId.stringStyleId(), location);
+      return response != null ? response.getTable() : null;
     } catch (RestClientException e) {
       if (e.isConflict()) {
         throw new TableAlreadyExistsException("Table already exists: " + tableId.stringStyleId());
       }
+      if (e.isNotFound()) {
+        throw new NamespaceNotFoundException(
+            "Namespace not found for table: " + tableId.stringStyleId());
+      }
       throw new InternalException("Failed to create table: " + e.getMessage());
     }
+  }
+
+  /** {@code <namespace location>/<table>.lance}; fails if the namespace has no location. */
+  private String defaultTableLocation(ObjectIdentifier tableId) {
+    List<String> parts = tableId.listStyleId();
+    DescribeNamespaceRequest nsRequest = new DescribeNamespaceRequest();
+    nsRequest.setId(parts.subList(0, parts.size() - 1));
+    Map<String, String> nsProperties = describeNamespace(nsRequest).getProperties();
+    String nsLocation = nsProperties != null ? nsProperties.get("location") : null;
+    if (nsLocation == null || nsLocation.isEmpty()) {
+      throw new InvalidInputException(
+          "No location for "
+              + tableId.stringStyleId()
+              + ": the request has none and its namespace has no 'location' property");
+    }
+    while (nsLocation.endsWith("/")) {
+      nsLocation = nsLocation.substring(0, nsLocation.length() - 1);
+    }
+    return nsLocation + "/" + parts.get(parts.size() - 1) + ".lance";
   }
 
   @Override
@@ -344,7 +408,7 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       String catalog = parts.get(0);
       String tableName = parts.get(parts.size() - 1);
       List<String> namespaceParts = parts.subList(1, parts.size() - 1);
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
       PolarisModels.LoadGenericTableResponse response =
           restClient.get(
@@ -392,23 +456,30 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       List<String> parts = namespaceId.listStyleId();
       String catalog = parts.get(0);
       List<String> namespaceParts = parts.subList(1, parts.size());
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
-      PolarisModels.ListGenericTablesResponse response =
-          restClient.get(
-              "/polaris/v1/" + catalog + "/namespaces/" + namespacePath + "/generic-tables",
-              PolarisModels.ListGenericTablesResponse.class);
-
-      ListTablesResponse result = new ListTablesResponse();
+      String path = "/polaris/v1/" + catalog + "/namespaces/" + namespacePath + "/generic-tables";
       Set<String> tableNames = new LinkedHashSet<>();
-      if (response.getIdentifiers() != null) {
-        for (PolarisModels.TableIdentifier id : response.getIdentifiers()) {
-          if (shouldIncludeTable(
-              catalog, namespacePath, id.getName(), request.getIncludeDeclared())) {
-            tableNames.add(id.getName());
+      String pageToken = null;
+      do {
+        PolarisModels.ListGenericTablesResponse response =
+            restClient.get(
+                withQuery(path, "", pageToken), PolarisModels.ListGenericTablesResponse.class);
+        if (response == null) {
+          break;
+        }
+        if (response.getIdentifiers() != null) {
+          for (PolarisModels.TableIdentifier id : response.getIdentifiers()) {
+            if (shouldIncludeTable(
+                catalog, namespacePath, id.getName(), request.getIncludeDeclared())) {
+              tableNames.add(id.getName());
+            }
           }
         }
-      }
+        pageToken = response.getNextPageToken();
+      } while (pageToken != null && !pageToken.isEmpty());
+
+      ListTablesResponse result = new ListTablesResponse();
       result.setTables(tableNames);
       return result;
     } catch (RestClientException e) {
@@ -430,7 +501,7 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       String catalog = parts.get(0);
       String tableName = parts.get(parts.size() - 1);
       List<String> namespaceParts = parts.subList(1, parts.size() - 1);
-      String namespacePath = String.join(".", namespaceParts);
+      String namespacePath = encodeNamespace(namespaceParts);
 
       PolarisModels.LoadGenericTableResponse getResponse =
           restClient.get(
@@ -473,6 +544,41 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
       }
       throw new InternalException("Failed to deregister table: " + e.getMessage());
     }
+  }
+
+  /**
+   * Encodes namespace levels for a Polaris (Iceberg REST) URL path: each level percent-encoded,
+   * levels joined by the unit separator 0x1F ("%1F"). Joining with "." addresses a single namespace
+   * whose name contains dots, so nested namespaces were never found.
+   */
+  static String encodeNamespace(List<String> levels) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < levels.size(); i++) {
+      if (i > 0) {
+        sb.append("%1F");
+      }
+      sb.append(encode(levels.get(i)));
+    }
+    return sb.toString();
+  }
+
+  private static String encode(String value) {
+    try {
+      return URLEncoder.encode(value, "UTF-8").replace("+", "%20");
+    } catch (UnsupportedEncodingException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static String withQuery(String path, String query, String pageToken) {
+    StringBuilder sb = new StringBuilder(query);
+    if (pageToken != null && !pageToken.isEmpty()) {
+      if (sb.length() > 0) {
+        sb.append('&');
+      }
+      sb.append("pageToken=").append(encode(pageToken));
+    }
+    return sb.length() == 0 ? path : path + "?" + sb;
   }
 
   @Override

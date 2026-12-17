@@ -31,6 +31,7 @@ import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.NamespaceExistsRequest;
+import org.lance.namespace.model.RegisterTableRequest;
 import org.lance.namespace.rest.RestClient;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -169,7 +170,61 @@ public class TestPolarisNamespace {
     ListNamespacesResponse response = namespace.listNamespaces(request);
 
     assertThat(response.getNamespaces()).hasSize(2);
-    assertThat(response.getNamespaces()).contains("test_catalog.schema1", "test_catalog.schema2");
+    assertThat(response.getNamespaces()).containsExactly("schema1", "schema2");
+  }
+
+  @Test
+  public void testListNestedNamespacesUsesParentQuery() throws IOException {
+    PolarisModels.ListNamespacesResponse page1 = new PolarisModels.ListNamespacesResponse();
+    page1.setNamespaces(Arrays.asList(Arrays.asList("sales", "emea", "retail")));
+    page1.setNextPageToken("t1");
+    PolarisModels.ListNamespacesResponse page2 = new PolarisModels.ListNamespacesResponse();
+    page2.setNamespaces(Arrays.asList(Arrays.asList("sales", "emea", "wholesale")));
+
+    when(restClient.get(
+            eq("/v1/test_catalog/namespaces?parent=sales%1Femea"),
+            eq(PolarisModels.ListNamespacesResponse.class)))
+        .thenReturn(page1);
+    when(restClient.get(
+            eq("/v1/test_catalog/namespaces?parent=sales%1Femea&pageToken=t1"),
+            eq(PolarisModels.ListNamespacesResponse.class)))
+        .thenReturn(page2);
+
+    ListNamespacesRequest request = new ListNamespacesRequest();
+    request.setId(Arrays.asList("test_catalog", "sales", "emea"));
+
+    assertThat(namespace.listNamespaces(request).getNamespaces())
+        .containsExactly("retail", "wholesale");
+  }
+
+  @Test
+  public void testDescribeNestedTableEncodesLevels() throws IOException {
+    PolarisModels.GenericTable table = new PolarisModels.GenericTable();
+    table.setName("orders");
+    table.setFormat("lance");
+    table.setBaseLocation("s3://bucket/sales/emea/retail/2026/orders.lance");
+    PolarisModels.LoadGenericTableResponse mockResponse =
+        new PolarisModels.LoadGenericTableResponse();
+    mockResponse.setTable(table);
+
+    when(restClient.get(
+            eq(
+                "/polaris/v1/test_catalog/namespaces/sales%1Femea%1Fretail%1F2026"
+                    + "/generic-tables/orders"),
+            eq(PolarisModels.LoadGenericTableResponse.class)))
+        .thenReturn(mockResponse);
+
+    DescribeTableRequest request = new DescribeTableRequest();
+    request.setId(Arrays.asList("test_catalog", "sales", "emea", "retail", "2026", "orders"));
+
+    assertThat(namespace.describeTable(request).getLocation())
+        .isEqualTo("s3://bucket/sales/emea/retail/2026/orders.lance");
+  }
+
+  @Test
+  public void testEncodeNamespace() {
+    assertThat(PolarisNamespace.encodeNamespace(Arrays.asList("a b", "c/d", "e")))
+        .isEqualTo("a%20b%1Fc%2Fd%1Fe");
   }
 
   @Test
@@ -238,6 +293,77 @@ public class TestPolarisNamespace {
     DeclareTableResponse response = namespace.declareTable(request);
 
     assertThat(response.getLocation()).isEqualTo("s3://bucket/path/to/table");
+  }
+
+  @Test
+  public void testDeclareTableDefaultsToNamespaceLocation() throws IOException {
+    PolarisModels.NamespaceResponse ns = new PolarisModels.NamespaceResponse();
+    ns.setProperties(Collections.singletonMap("location", "s3://bucket/sales/emea/"));
+    when(restClient.get(
+            eq("/v1/test_catalog/namespaces/sales%1Femea"),
+            eq(PolarisModels.NamespaceResponse.class)))
+        .thenReturn(ns);
+    when(restClient.post(
+            eq("/polaris/v1/test_catalog/namespaces/sales%1Femea/generic-tables"),
+            any(PolarisModels.CreateGenericTableRequest.class),
+            eq(PolarisModels.LoadGenericTableResponse.class)))
+        .thenAnswer(
+            invocation -> {
+              PolarisModels.CreateGenericTableRequest sent = invocation.getArgument(1);
+              PolarisModels.GenericTable table = new PolarisModels.GenericTable();
+              table.setName(sent.getName());
+              table.setFormat(sent.getFormat());
+              table.setBaseLocation(sent.getBaseLocation());
+              PolarisModels.LoadGenericTableResponse response =
+                  new PolarisModels.LoadGenericTableResponse();
+              response.setTable(table);
+              return response;
+            });
+
+    DeclareTableRequest request = new DeclareTableRequest();
+    request.setId(Arrays.asList("test_catalog", "sales", "emea", "changes"));
+
+    assertThat(namespace.declareTable(request).getLocation())
+        .isEqualTo("s3://bucket/sales/emea/changes.lance");
+  }
+
+  @Test
+  public void testDeclareTableWithoutAnyLocationCreatesNothing() throws IOException {
+    PolarisModels.NamespaceResponse ns = new PolarisModels.NamespaceResponse();
+    ns.setProperties(Collections.emptyMap());
+    when(restClient.get(
+            eq("/v1/test_catalog/namespaces/schema1"), eq(PolarisModels.NamespaceResponse.class)))
+        .thenReturn(ns);
+
+    DeclareTableRequest request = new DeclareTableRequest();
+    request.setId(Arrays.asList("test_catalog", "schema1", "t"));
+
+    assertThatThrownBy(() -> namespace.declareTable(request))
+        .isInstanceOf(LanceNamespaceException.class)
+        .hasMessageContaining("no 'location'");
+    verify(restClient, never()).post(any(String.class), any(), any());
+  }
+
+  @Test
+  public void testRegisterTable() throws IOException {
+    PolarisModels.GenericTable table = new PolarisModels.GenericTable();
+    table.setName("spans");
+    table.setFormat("lance");
+    table.setBaseLocation("s3://bucket/bronze/otel/spans.lance");
+    PolarisModels.LoadGenericTableResponse response = new PolarisModels.LoadGenericTableResponse();
+    response.setTable(table);
+    when(restClient.post(
+            eq("/polaris/v1/test_catalog/namespaces/bronze%1Fotel/generic-tables"),
+            any(PolarisModels.CreateGenericTableRequest.class),
+            eq(PolarisModels.LoadGenericTableResponse.class)))
+        .thenReturn(response);
+
+    RegisterTableRequest request = new RegisterTableRequest();
+    request.setId(Arrays.asList("test_catalog", "bronze", "otel", "spans"));
+    request.setLocation("s3://bucket/bronze/otel/spans.lance");
+
+    assertThat(namespace.registerTable(request).getLocation())
+        .isEqualTo("s3://bucket/bronze/otel/spans.lance");
   }
 
   @Test
