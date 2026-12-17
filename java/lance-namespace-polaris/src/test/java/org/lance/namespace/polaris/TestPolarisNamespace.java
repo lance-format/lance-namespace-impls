@@ -169,7 +169,61 @@ public class TestPolarisNamespace {
     ListNamespacesResponse response = namespace.listNamespaces(request);
 
     assertThat(response.getNamespaces()).hasSize(2);
-    assertThat(response.getNamespaces()).contains("test_catalog.schema1", "test_catalog.schema2");
+    assertThat(response.getNamespaces()).containsExactly("schema1", "schema2");
+  }
+
+  @Test
+  public void testListNestedNamespacesUsesParentQuery() throws IOException {
+    PolarisModels.ListNamespacesResponse page1 = new PolarisModels.ListNamespacesResponse();
+    page1.setNamespaces(Arrays.asList(Arrays.asList("sales", "emea", "retail")));
+    page1.setNextPageToken("t1");
+    PolarisModels.ListNamespacesResponse page2 = new PolarisModels.ListNamespacesResponse();
+    page2.setNamespaces(Arrays.asList(Arrays.asList("sales", "emea", "wholesale")));
+
+    when(restClient.get(
+            eq("/v1/test_catalog/namespaces?parent=sales%1Femea"),
+            eq(PolarisModels.ListNamespacesResponse.class)))
+        .thenReturn(page1);
+    when(restClient.get(
+            eq("/v1/test_catalog/namespaces?parent=sales%1Femea&pageToken=t1"),
+            eq(PolarisModels.ListNamespacesResponse.class)))
+        .thenReturn(page2);
+
+    ListNamespacesRequest request = new ListNamespacesRequest();
+    request.setId(Arrays.asList("test_catalog", "sales", "emea"));
+
+    assertThat(namespace.listNamespaces(request).getNamespaces())
+        .containsExactly("retail", "wholesale");
+  }
+
+  @Test
+  public void testDescribeNestedTableEncodesLevels() throws IOException {
+    PolarisModels.GenericTable table = new PolarisModels.GenericTable();
+    table.setName("orders");
+    table.setFormat("lance");
+    table.setBaseLocation("s3://bucket/sales/emea/retail/2026/orders.lance");
+    PolarisModels.LoadGenericTableResponse mockResponse =
+        new PolarisModels.LoadGenericTableResponse();
+    mockResponse.setTable(table);
+
+    when(restClient.get(
+            eq(
+                "/polaris/v1/test_catalog/namespaces/sales%1Femea%1Fretail%1F2026"
+                    + "/generic-tables/orders"),
+            eq(PolarisModels.LoadGenericTableResponse.class)))
+        .thenReturn(mockResponse);
+
+    DescribeTableRequest request = new DescribeTableRequest();
+    request.setId(Arrays.asList("test_catalog", "sales", "emea", "retail", "2026", "orders"));
+
+    assertThat(namespace.describeTable(request).getLocation())
+        .isEqualTo("s3://bucket/sales/emea/retail/2026/orders.lance");
+  }
+
+  @Test
+  public void testEncodeNamespace() {
+    assertThat(PolarisNamespace.encodeNamespace(Arrays.asList("a b", "c/d", "e")))
+        .isEqualTo("a%20b%1Fc%2Fd%1Fe");
   }
 
   @Test

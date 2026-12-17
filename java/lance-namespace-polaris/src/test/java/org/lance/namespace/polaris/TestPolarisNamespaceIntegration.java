@@ -44,6 +44,7 @@ import java.net.URL;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -226,7 +227,7 @@ public class TestPolarisNamespaceIntegration {
     ListNamespacesRequest listRequest = new ListNamespacesRequest();
     listRequest.setId(Collections.singletonList(testCatalog));
     ListNamespacesResponse listResponse = namespace.listNamespaces(listRequest);
-    assertThat(listResponse.getNamespaces()).contains(testCatalog + "." + testNamespace);
+    assertThat(listResponse.getNamespaces()).contains(testNamespace);
 
     // Drop namespace
     DropNamespaceRequest dropRequest = new DropNamespaceRequest();
@@ -301,5 +302,57 @@ public class TestPolarisNamespaceIntegration {
 
     DeclareTableResponse response = namespace.declareTable(createRequest);
     assertThat(response.getLocation()).isNotNull();
+  }
+
+  @Test
+  public void testNestedNamespaces() {
+    List<String> parent = Arrays.asList(testCatalog, testNamespace);
+    List<String> child = Arrays.asList(testCatalog, testNamespace, "child");
+    List<String> grandchild = Arrays.asList(testCatalog, testNamespace, "child", "grandchild");
+    for (List<String> id : Arrays.asList(parent, child, grandchild)) {
+      CreateNamespaceRequest create = new CreateNamespaceRequest();
+      create.setId(id);
+      namespace.createNamespace(create);
+    }
+
+    // Children are listed by name, relative to the parent
+    ListNamespacesRequest listRoot = new ListNamespacesRequest();
+    listRoot.setId(Collections.singletonList(testCatalog));
+    assertThat(namespace.listNamespaces(listRoot).getNamespaces()).contains(testNamespace);
+    ListNamespacesRequest listParent = new ListNamespacesRequest();
+    listParent.setId(parent);
+    assertThat(namespace.listNamespaces(listParent).getNamespaces()).containsExactly("child");
+    ListNamespacesRequest listChild = new ListNamespacesRequest();
+    listChild.setId(child);
+    assertThat(namespace.listNamespaces(listChild).getNamespaces()).containsExactly("grandchild");
+
+    DescribeNamespaceRequest describeNs = new DescribeNamespaceRequest();
+    describeNs.setId(grandchild);
+    namespace.describeNamespace(describeNs); // Should not throw
+
+    // A table three levels down
+    List<String> tableId = Arrays.asList(testCatalog, testNamespace, "child", "grandchild", "t");
+    DeclareTableRequest declare = new DeclareTableRequest();
+    declare.setId(tableId);
+    declare.setLocation("/tmp/polaris-test/" + testNamespace + "/child/grandchild/t.lance");
+    namespace.declareTable(declare);
+
+    DescribeTableRequest describe = new DescribeTableRequest();
+    describe.setId(tableId);
+    assertThat(namespace.describeTable(describe).getLocation())
+        .isEqualTo("/tmp/polaris-test/" + testNamespace + "/child/grandchild/t.lance");
+    ListTablesRequest listTables = new ListTablesRequest();
+    listTables.setId(grandchild);
+    listTables.setIncludeDeclared(true);
+    assertThat(namespace.listTables(listTables).getTables()).containsExactly("t");
+
+    DeregisterTableRequest deregister = new DeregisterTableRequest();
+    deregister.setId(tableId);
+    namespace.deregisterTable(deregister);
+    for (List<String> id : Arrays.asList(grandchild, child)) {
+      DropNamespaceRequest drop = new DropNamespaceRequest();
+      drop.setId(id);
+      namespace.dropNamespace(drop);
+    }
   }
 }
