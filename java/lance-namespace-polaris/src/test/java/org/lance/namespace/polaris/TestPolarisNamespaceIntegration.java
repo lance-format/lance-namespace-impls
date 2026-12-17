@@ -302,4 +302,22 @@ public class TestPolarisNamespaceIntegration {
     DeclareTableResponse response = namespace.declareTable(createRequest);
     assertThat(response.getLocation()).isNotNull();
   }
+
+  @Test
+  public void testClientCredentials() throws Exception {
+    // The namespace fetches (and renews) its own OAuth2 token from Polaris
+    Map<String, String> config = new HashMap<>();
+    config.put("endpoint", POLARIS_ENDPOINT);
+    config.put("client_id", CLIENT_ID);
+    config.put("client_secret", CLIENT_SECRET);
+    try (PolarisNamespace withCredentials = new PolarisNamespace()) {
+      withCredentials.initialize(config, allocator);
+      CreateNamespaceRequest create = new CreateNamespaceRequest();
+      create.setId(Arrays.asList(testCatalog, testNamespace));
+      withCredentials.createNamespace(create);
+      NamespaceExistsRequest exists = new NamespaceExistsRequest();
+      exists.setId(Arrays.asList(testCatalog, testNamespace));
+      withCredentials.namespaceExists(exists); // Should not throw
+    }
+  }
 }
