@@ -83,7 +83,9 @@ public class PolarisNamespace implements LanceNamespace, Closeable {
             .readTimeout(config.getReadTimeout(), TimeUnit.MILLISECONDS)
             .maxRetries(config.getMaxRetries());
 
-    if (config.getAuthToken() != null) {
+    if (config.hasClientCredentials()) {
+      clientBuilder.authTokenSupplier(new PolarisOAuth2TokenProvider(config));
+    } else if (config.getAuthToken() != null) {
       clientBuilder.authToken(config.getAuthToken());
     }
 

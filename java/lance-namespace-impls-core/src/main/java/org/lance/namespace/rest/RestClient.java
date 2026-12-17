@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * A reusable REST client for making HTTP requests to REST APIs.
@@ -82,6 +83,7 @@ public class RestClient implements Closeable {
 
   private final String baseUrl;
   private final Map<String, String> defaultHeaders;
+  private final Supplier<String> authTokenSupplier;
   private final CloseableHttpClient httpClient;
   private final ObjectMapper objectMapper;
   private final int maxRetries;
@@ -93,6 +95,7 @@ public class RestClient implements Closeable {
             ? builder.baseUrl.substring(0, builder.baseUrl.length() - 1)
             : builder.baseUrl;
     this.defaultHeaders = new HashMap<>(builder.defaultHeaders);
+    this.authTokenSupplier = builder.authTokenSupplier;
     this.maxRetries = builder.maxRetries;
     this.retryDelayMs = builder.retryDelayMs;
 
@@ -232,6 +235,12 @@ public class RestClient implements Closeable {
   private <T> T execute(HttpUriRequestBase request, Object body, Class<T> responseType)
       throws RestClientException {
     defaultHeaders.forEach(request::addHeader);
+    if (authTokenSupplier != null) {
+      String token = authTokenSupplier.get();
+      if (token != null && !token.isEmpty()) {
+        request.setHeader("Authorization", "Bearer " + token);
+      }
+    }
 
     if (body != null) {
       try {
@@ -331,6 +340,7 @@ public class RestClient implements Closeable {
     private int maxRetries = DEFAULT_MAX_RETRIES;
     private long retryDelayMs = DEFAULT_RETRY_DELAY_MS;
     private ObjectMapper objectMapper;
+    private Supplier<String> authTokenSupplier;
 
     public Builder baseUrl(String baseUrl) {
       this.baseUrl = Objects.requireNonNull(baseUrl, "baseUrl cannot be null");
@@ -351,6 +361,15 @@ public class RestClient implements Closeable {
       if (token != null && !token.isEmpty()) {
         this.defaultHeaders.put("Authorization", "Bearer " + token);
       }
+      return this;
+    }
+
+    /**
+     * Supplies the bearer token per request, for tokens that expire and are refreshed (OAuth2).
+     * Takes precedence over a fixed {@link #authToken(String)}.
+     */
+    public Builder authTokenSupplier(Supplier<String> authTokenSupplier) {
+      this.authTokenSupplier = authTokenSupplier;
       return this;
     }
 

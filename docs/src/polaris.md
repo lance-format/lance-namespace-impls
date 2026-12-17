@@ -16,6 +16,12 @@ The **endpoint** property is required and specifies the Polaris server endpoint 
 
 The **auth_token** property is optional and specifies the bearer token for authentication.
 
+The **client_id** and **client_secret** properties are optional and must be set together. When set, the implementation obtains bearer tokens itself with the OAuth2 client-credentials grant and requests a new one shortly before each expires, so long-running clients keep working past the token lifetime. They take precedence over **auth_token**.
+
+The **scope** property is optional and specifies the OAuth2 scope to request. Default value is `PRINCIPAL_ROLE:ALL`.
+
+The **oauth2_server_uri** property is optional and specifies the token endpoint. Default value is `{endpoint}/api/catalog/v1/oauth/tokens`.
+
 The **connect_timeout** property is optional and specifies the connection timeout in milliseconds. Default value is `10000` (10 seconds).
 
 The **read_timeout** property is optional and specifies the read timeout in milliseconds. Default value is `30000` (30 seconds).
