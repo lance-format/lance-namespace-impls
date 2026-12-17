@@ -135,8 +135,7 @@ class TestPolarisNamespaceIntegration(unittest.TestCase):
         list_request = ListNamespacesRequest()
         list_request.id = [self.test_catalog]
         list_response = self.namespace.list_namespaces(list_request)
-        full_ns_name = f"{self.test_catalog}.{self.test_namespace}"
-        self.assertIn(full_ns_name, list_response.namespaces)
+        self.assertIn(self.test_namespace, list_response.namespaces)
 
         # Drop namespace
         drop_request = DropNamespaceRequest()

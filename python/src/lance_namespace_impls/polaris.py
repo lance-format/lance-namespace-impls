@@ -3,6 +3,7 @@ Polaris Catalog namespace implementation for Lance.
 """
 
 import logging
+import urllib.parse
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -44,6 +45,13 @@ from lance_namespace_impls.table_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _encode_namespace(levels: List[str]) -> str:
+    """Namespace levels for a Polaris (Iceberg REST) URL path: each level percent-encoded,
+    joined by the unit separator 0x1F ("%1F"). Joining with "." addresses a single namespace
+    whose name contains dots, so nested namespaces were never found."""
+    return "%1F".join(urllib.parse.quote(level, safe="") for level in levels)
 
 
 @dataclass
@@ -119,23 +127,22 @@ class PolarisNamespace(LanceNamespace):
 
         try:
             catalog = ns_id[0]
-            if len(ns_id) == 1:
-                # List namespaces at catalog level
-                path = f"/v1/{catalog}/namespaces"
-            else:
-                # List nested namespaces
-                parent_path = ".".join(ns_id[1:])
-                path = f"/v1/{catalog}/namespaces/{parent_path}/namespaces"
+            # Iceberg REST lists child namespaces with ?parent=<levels joined by 0x1F>
+            params = {"parent": "\x1f".join(ns_id[1:])} if len(ns_id) > 1 else {}
 
-            response = self.rest_client.get(path)
-
+            # Return the names of the immediate children, relative to the parent
             namespaces = []
-            if response and "namespaces" in response:
-                for ns in response["namespaces"]:
+            while True:
+                response = self.rest_client.get(
+                    f"/v1/{catalog}/namespaces", params=params or None
+                )
+                for ns in (response or {}).get("namespaces") or []:
                     if ns:
-                        # Prefix with catalog name
-                        full_ns = [catalog] + list(ns)
-                        namespaces.append(".".join(full_ns))
+                        namespaces.append(ns[-1])
+                token = (response or {}).get("next-page-token")
+                if not token:
+                    break
+                params = {**params, "pageToken": token}
 
             namespaces = sorted(set(namespaces))
 
@@ -201,7 +208,7 @@ class PolarisNamespace(LanceNamespace):
 
         try:
             catalog = ns_id[0]
-            namespace_path = ".".join(ns_id[1:])
+            namespace_path = _encode_namespace(ns_id[1:])
             response = self.rest_client.get(
                 f"/v1/{catalog}/namespaces/{namespace_path}"
             )
@@ -236,7 +243,7 @@ class PolarisNamespace(LanceNamespace):
 
         try:
             catalog = ns_id[0]
-            namespace_path = ".".join(ns_id[1:])
+            namespace_path = _encode_namespace(ns_id[1:])
             self.rest_client.delete(f"/v1/{catalog}/namespaces/{namespace_path}")
 
             logger.info(f"Dropped namespace: {catalog}.{namespace_path}")
@@ -261,14 +268,15 @@ class PolarisNamespace(LanceNamespace):
 
         try:
             catalog = ns_id[0]
-            namespace_path = ".".join(ns_id[1:])
-            response = self.rest_client.get(
-                f"/polaris/v1/{catalog}/namespaces/{namespace_path}/generic-tables"
-            )
-
+            namespace_path = _encode_namespace(ns_id[1:])
             tables = []
-            if response and "identifiers" in response:
-                for table_id in response["identifiers"]:
+            params = None
+            while True:
+                response = self.rest_client.get(
+                    f"/polaris/v1/{catalog}/namespaces/{namespace_path}/generic-tables",
+                    params=params,
+                )
+                for table_id in (response or {}).get("identifiers") or []:
                     table_name = table_id.get("name")
                     if table_name and self._should_include_lance_table(
                         catalog,
@@ -277,6 +285,10 @@ class PolarisNamespace(LanceNamespace):
                         request.include_declared,
                     ):
                         tables.append(table_name)
+                token = (response or {}).get("next-page-token")
+                if not token:
+                    break
+                params = {"pageToken": token}
 
             tables = sorted(set(tables))
 
@@ -325,7 +337,7 @@ class PolarisNamespace(LanceNamespace):
                 "properties": properties,
             }
 
-            namespace_path = ".".join(namespace)
+            namespace_path = _encode_namespace(namespace)
             response = self.rest_client.post(
                 f"/polaris/v1/{catalog}/namespaces/{namespace_path}/generic-tables",
                 create_request,
@@ -383,7 +395,7 @@ class PolarisNamespace(LanceNamespace):
         table_name = table_id[-1]
 
         try:
-            namespace_path = ".".join(namespace)
+            namespace_path = _encode_namespace(namespace)
 
             response = self.rest_client.get(
                 f"/polaris/v1/{catalog}/namespaces/{namespace_path}/generic-tables/{table_name}"
@@ -434,7 +446,7 @@ class PolarisNamespace(LanceNamespace):
         table_name = table_id[-1]
 
         try:
-            namespace_path = ".".join(namespace)
+            namespace_path = _encode_namespace(namespace)
 
             response = self.rest_client.get(
                 f"/polaris/v1/{catalog}/namespaces/{namespace_path}/generic-tables/{table_name}"
